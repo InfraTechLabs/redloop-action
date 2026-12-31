@@ -1,0 +1,571 @@
+name: RedLoop Security Gate
+description: Evaluate RedLoop PR security gates with a sticky PR comment, download SARIF 2.1.0 reports, or trigger RedLoop scans.
+author: RedLoop
+
+inputs:
+  url:
+    description: Base URL of your RedLoop deployment, with https (e.g. https://redloop.example.com).
+    required: true
+  token:
+    description: A RedLoop automation token, made under Settings → API & MCP → Automation tokens.
+    required: true
+  application-id:
+    description: Target application UUID from RedLoop.
+    required: true
+  mode:
+    description: "Execution mode: pr-gate (default), sarif, or scan."
+    required: false
+    default: "pr-gate"
+  threshold:
+    description: "Minimum blocking severity for pr-gate: critical, high, medium, or low. Unset (default): the application's release gate in RedLoop."
+    required: false
+    default: ""
+  post-comment:
+    description: "Post or update a single sticky PR comment with the PR gate summary (true or false)."
+    required: false
+    default: "true"
+  upload-sarif:
+    description: "Download the target's SARIF 2.1.0 report and expose its path in the sarif-file output (true or false). A repository that is not private gets it on its default branch alone."
+    required: false
+    default: "false"
+  box-mode:
+    description: "Scan type when mode is scan: black_box, gray_box, or white_box (default)."
+    required: false
+    default: "white_box"
+  github-token:
+    description: "GitHub token used to list the changed files and to post or update the sticky PR comment (defaults to github.token)."
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  verdict:
+    description: "Gate verdict (pass, fail, or inconclusive for pr-gate; passed, blocking, or inconclusive for scan)."
+    value: ${{ steps.redloop.outputs.verdict }}
+  blocking-count:
+    description: "Number of blocking open findings matched by the PR gate."
+    value: ${{ steps.redloop.outputs.blocking-count }}
+  matched-count:
+    description: "Total number of open findings matched by the PR gate."
+    value: ${{ steps.redloop.outputs.matched-count }}
+  sarif-file:
+    description: "Path to the downloaded SARIF 2.1.0 report when mode is sarif or upload-sarif is true. Empty in a repository that is not private, on any branch but the default one."
+    value: ${{ steps.redloop.outputs.sarif-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Run RedLoop Security Gate
+      id: redloop
+      shell: bash
+      env:
+        REDLOOP_URL: ${{ inputs.url }}
+        REDLOOP_TOKEN: ${{ inputs.token }}
+        REDLOOP_APP_ID: ${{ inputs.application-id }}
+        REDLOOP_MODE: ${{ inputs.mode }}
+        REDLOOP_THRESHOLD: ${{ inputs.threshold }}
+        REDLOOP_POST_COMMENT: ${{ inputs.post-comment }}
+        REDLOOP_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        REDLOOP_BOX_MODE: ${{ inputs.box-mode }}
+        REDLOOP_PRIVATE_REPO: ${{ github.event.repository.private }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        GH_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        GH_REF: ${{ github.ref }}
+        GH_BASE_REF: ${{ github.base_ref }}
+        GH_QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+        GH_EVENT_NAME: ${{ github.event_name }}
+        GH_EVENT_PATH: ${{ github.event_path }}
+        GH_REPOSITORY: ${{ github.repository }}
+        GH_API_URL: ${{ github.api_url }}
+      run: |
+        set -euo pipefail
+
+        BASE_URL="${REDLOOP_URL%/}"
+        if [ -z "${BASE_URL}" ]; then
+          echo "::error::Input 'url' is required."
+          exit 1
+        fi
+        case "${BASE_URL}" in
+          https://?*) ;;
+          *)
+            echo "::error::Input 'url' must start with https://. Over http, others on the network could read the token and change the verdict."
+            exit 1
+            ;;
+        esac
+        if [ -z "${REDLOOP_TOKEN}" ]; then
+          echo "::error::Input 'token' is required."
+          exit 1
+        fi
+        if ! printf '%s' "${REDLOOP_APP_ID}" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'; then
+          echo "::error::Input 'application-id' must be a valid UUID."
+          exit 1
+        fi
+
+        case "${REDLOOP_MODE}" in
+          pr-gate|sarif|scan) ;;
+          *)
+            echo "::error::Invalid mode '${REDLOOP_MODE}'. Expected pr-gate, sarif, or scan."
+            exit 1
+            ;;
+        esac
+
+        case "${REDLOOP_THRESHOLD}" in
+          ""|critical|high|medium|low) ;;
+          *)
+            echo "::error::Invalid threshold '${REDLOOP_THRESHOLD}'. Expected critical, high, medium, or low."
+            exit 1
+            ;;
+        esac
+
+        case "${REDLOOP_BOX_MODE}" in
+          black_box|gray_box|white_box) ;;
+          *)
+            echo "::error::Invalid box-mode '${REDLOOP_BOX_MODE}'. Expected black_box, gray_box, or white_box."
+            exit 1
+            ;;
+        esac
+
+        case "${REDLOOP_POST_COMMENT}" in
+          ""|true|false) ;;
+          *)
+            echo "::error::Invalid post-comment '${REDLOOP_POST_COMMENT}'. Expected true or false."
+            exit 1
+            ;;
+        esac
+
+        case "${REDLOOP_UPLOAD_SARIF}" in
+          ""|true|false) ;;
+          *)
+            echo "::error::Invalid upload-sarif '${REDLOOP_UPLOAD_SARIF}'. Expected true or false."
+            exit 1
+            ;;
+        esac
+
+        WORK_DIR=$(mktemp -d)
+        trap 'rm -rf "${WORK_DIR:-}"' EXIT
+        ANSWER="${WORK_DIR}/answer"
+
+        # A read is tried again. What starts a run or writes a comment never is: it may have
+        # been done, though its answer was lost.
+        # Not for as long as a server asks for (`Retry-After`), which may be hours.
+        AGAIN=(--retry 3 --retry-connrefused --retry-max-time 240)
+
+        # A token reaches curl on its standard input: every account on the machine can read a
+        # program's arguments.
+        redloop() {
+          # No redirect is followed: an answer from another address is not RedLoop's.
+          printf 'Authorization: Bearer %s\n' "${REDLOOP_TOKEN}" \
+            | curl -fsSL --max-redirs 0 --max-time 60 -H @- "$@"
+        }
+        github() {
+          printf 'Authorization: Bearer %s\n' "${GH_TOKEN}" \
+            | curl -fsSL --max-time 60 -H @- \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" "$@"
+        }
+
+        VERDICT=""
+        BLOCKING_COUNT="0"
+        MATCHED_COUNT="0"
+        SARIF_FILE=""
+        REPORT_FAILED=0
+
+        write_outputs() {
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            {
+              printf 'verdict=%s\n' "${VERDICT}"
+              printf 'blocking-count=%s\n' "${BLOCKING_COUNT}"
+              printf 'matched-count=%s\n' "${MATCHED_COUNT}"
+              printf 'sarif-file=%s\n' "${SARIF_FILE}"
+            } >> "${GITHUB_OUTPUT}"
+          fi
+        }
+
+        download_sarif() {
+          # GitHub prints an uploaded alert beside the changed lines of a pull request, to
+          # everyone who may read the repository, from a run of the request or of any branch that
+          # has one open. The default branch's stand under Security, for people with write access,
+          # but for a pull request opened from that branch, which prints them too.
+          # A schedule names no repository, and runs on the default branch alone.
+          if [ "${REDLOOP_PRIVATE_REPO:-}" != "true" ] && [ -n "${GH_DEFAULT_BRANCH:-}" ] \
+             && [ "${GH_REF:-}" != "refs/heads/${GH_DEFAULT_BRANCH}" ]; then
+            echo "::notice::No SARIF file: this repository is not private, and GitHub would show its findings to everyone on a pull request. The run on the default branch writes it."
+            return 0
+          fi
+          # Whatever the checkout holds under that name goes first: curl would write through a link.
+          if ! rm -f redloop.sarif \
+             || ! redloop "${AGAIN[@]}" --max-time 300 -o redloop.sarif \
+               "${BASE_URL}/api/reports/target/${REDLOOP_APP_ID}.sarif" \
+             || ! jq -es 'length == 1 and (.[0].version | type == "string")' redloop.sarif > /dev/null; then
+            rm -f redloop.sarif || true
+            REPORT_FAILED=1
+            echo "::error::The SARIF report could not be downloaded from RedLoop.${VERDICT:+ The verdict above stands.}"
+            return 0
+          fi
+          SARIF_FILE="redloop.sarif"
+          echo "Downloaded SARIF report to ${SARIF_FILE}."
+        }
+
+        post_sticky_comment() {
+          local summary="$1"
+          local pr_number="$2"
+          local marker="<!-- redloop-pr-gate -->"
+          local payload existing_id comments_json page count
+
+          if [ -z "${GH_TOKEN}" ] || [ -z "${GH_REPOSITORY}" ] || [ -z "${pr_number}" ]; then
+            return 0
+          fi
+
+          # The commit, so that a verdict left standing is not read as a later commit's.
+          payload=$(jq -n --arg marker "${marker}" --arg summary "${summary}" --arg sha "${HEAD_SHA}" \
+            '{body: ($marker + "\n" + $summary + (if $sha != "" then "\n\nJudged at commit \($sha)." else "" end))}') \
+            || return 1
+          existing_id=""
+
+          for page in 1 2 3 4 5 6 7 8 9 10; do
+            if ! comments_json=$(github "${AGAIN[@]}" \
+                 "${GH_API_URL}/repos/${GH_REPOSITORY}/issues/${pr_number}/comments?per_page=100&page=${page}") \
+               || ! printf '%s' "${comments_json}" | jq -es 'length == 1 and (.[0] | type == "array")' > /dev/null; then
+              echo "::warning::Could not list existing PR comments (check pull-requests: write permission)."
+              return 0
+            fi
+            # Only reuse a Bot's comment that starts with the marker, so one that quotes it, a
+            # contributor's or another bot's, is neither taken for ours nor overwritten.
+            existing_id=$(printf '%s' "${comments_json}" | jq -r --arg m "${marker}" '
+              [.[] | select(((.user.type // "") == "Bot") and ((.body // "") | startswith($m))) | .id] | first // empty
+            ')
+            if [ -n "${existing_id}" ]; then
+              break
+            fi
+            count=$(printf '%s' "${comments_json}" | jq -r 'length')
+            if [ "${count}" -lt 100 ]; then
+              break
+            fi
+          done
+
+          if [ -n "${existing_id}" ]; then
+            if github -X PATCH \
+              -H "Content-Type: application/json" \
+              -d "${payload}" \
+              "${GH_API_URL}/repos/${GH_REPOSITORY}/issues/comments/${existing_id}" > /dev/null; then
+              return 0
+            fi
+            echo "::warning::Could not update existing RedLoop PR comment (${existing_id}); posting a new comment instead."
+          fi
+
+          if ! github -X POST \
+            -H "Content-Type: application/json" \
+            -d "${payload}" \
+            "${GH_API_URL}/repos/${GH_REPOSITORY}/issues/${pr_number}/comments" > /dev/null; then
+            echo "::warning::Could not create sticky RedLoop PR comment (check pull-requests: write permission)."
+          fi
+        }
+
+        if [ "${REDLOOP_MODE}" = "sarif" ]; then
+          download_sarif
+          write_outputs
+          exit "${REPORT_FAILED}"
+        fi
+
+        if [ "${REDLOOP_MODE}" = "pr-gate" ]; then
+          FILES_TMP="${WORK_DIR}/files.txt"
+          : > "${FILES_TMP}"
+          TOTAL_FILES=0
+
+          PR_NUMBER=""
+          HEAD_SHA=""
+          LISTABLE=""
+          if { [ "${GH_EVENT_NAME}" = "pull_request" ] || [ "${GH_EVENT_NAME}" = "pull_request_target" ]; } \
+             && [ -n "${GH_EVENT_PATH}" ] && [ -r "${GH_EVENT_PATH}" ]; then
+            PR_NUMBER=$(jq -r '.pull_request.number // empty' "${GH_EVENT_PATH}")
+            HEAD_SHA=$(jq -r '.pull_request.head.sha // empty' "${GH_EVENT_PATH}")
+            if [ -n "${GH_TOKEN}" ] && [ -n "${GH_REPOSITORY}" ] && [ -n "${GH_API_URL}" ]; then
+              LISTABLE="${PR_NUMBER}"
+            fi
+          fi
+
+          if [ -n "${LISTABLE}" ]; then
+            for page in $(seq 1 30); do
+              : > "${ANSWER}"
+              if ! github "${AGAIN[@]}" -o "${ANSWER}" \
+                "${GH_API_URL}/repos/${GH_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100&page=${page}"; then
+                echo "::error::Failed to list changed files for PR #${PR_NUMBER} from GitHub API (page ${page}). Give the job 'pull-requests: read', or write, and run it again."
+                exit 1
+              fi
+              if ! jq -es 'length == 1 and (.[0] | type == "array" and all(.[]; .filename | type == "string"))' \
+                "${ANSWER}" > /dev/null; then
+                echo "::error::GitHub's list of changed files could not be read (page ${page}), so this pull request is not judged. Run the job again."
+                exit 1
+              fi
+              page_count=$(jq 'length' "${ANSWER}")
+              if [ "${page_count}" -eq 0 ]; then
+                break
+              fi
+              # A renamed file's old name too: an issue recorded there is touched by the PR.
+              # Percent-encoded one a line, as below.
+              jq -r '.[] | .filename, (.previous_filename // empty) | @uri' "${ANSWER}" >> "${FILES_TMP}"
+              TOTAL_FILES=$((TOTAL_FILES + page_count))
+              if [ "${page_count}" -lt 100 ]; then
+                break
+              fi
+            done
+            # The list is the request's of now. A run started again keeps its old commit, and a later
+            # list would judge that one by files it does not hold.
+            : > "${ANSWER}"
+            NOW_SHA=""
+            if github "${AGAIN[@]}" -o "${ANSWER}" "${GH_API_URL}/repos/${GH_REPOSITORY}/pulls/${PR_NUMBER}"; then
+              NOW_SHA=$(jq -rs 'if length == 1 then .[0].head.sha | strings else empty end' "${ANSWER}") || true
+            fi
+            if [ -z "${NOW_SHA}" ] || [ -z "${HEAD_SHA}" ]; then
+              echo "::error::GitHub did not say which commit PR #${PR_NUMBER} stands at, so it is not judged. Run the job again."
+              exit 1
+            fi
+            if [ "${NOW_SHA}" != "${HEAD_SHA}" ]; then
+              echo "::error::PR #${PR_NUMBER} now stands at another commit than the one this run is for, so it is not judged here. That commit has its own run."
+              exit 1
+            fi
+            # The list is also what the request adds to its base branch of now.
+            NOW_BASE=$(jq -r '.base.ref | strings' "${ANSWER}") || true
+            if [ "${NOW_BASE}" != "${GH_BASE_REF}" ]; then
+              echo "::error::PR #${PR_NUMBER} now has another base branch than the one this run is for, so it is not judged here. Edit or push to the request to start a new run."
+              exit 1
+            fi
+            # What is missing from the list would pass unseen. GitHub lists 3,000 at most (below).
+            EXPECTED=$(jq -r '.pull_request.changed_files | numbers' "${GH_EVENT_PATH}")
+            if [ "${TOTAL_FILES}" -lt 3000 ] && [ "${TOTAL_FILES}" -lt "${EXPECTED:-3000}" ]; then
+              echo "::error::GitHub listed ${TOTAL_FILES} of the ${EXPECTED:-unknown number of} files this pull request changes, so it is not judged. Run the job again, or push a new commit."
+              exit 1
+            fi
+          elif [ "${GH_EVENT_NAME}" = "pull_request_target" ]; then
+            # What is checked out is the base repository's default branch, which holds no change.
+            echo "::error::On pull_request_target this action reads the change from GitHub, which needs 'github-token'. Leave that input out to use the job's own token."
+            exit 1
+          elif [ -n "${GH_BASE_REF}" ] || [ "${GH_EVENT_NAME}" = "merge_group" ]; then
+            # A merge queue's group is judged on what it adds to the commit it starts from.
+            BASE="origin/${GH_BASE_REF}"
+            if [ "${GH_EVENT_NAME}" = "merge_group" ]; then BASE="${GH_QUEUE_BASE}"; fi
+            if ! git rev-parse --verify --quiet "${BASE}^{commit}" > /dev/null; then
+              echo "::error::Base ref '${BASE}' not found. Configure actions/checkout with 'fetch-depth: 0'."
+              exit 1
+            fi
+            # NUL-ended names: git quotes a name holding a quote or a backslash otherwise.
+            # A submodule too, whatever the repository's own .gitmodules says to ignore.
+            git diff -z --name-only --no-renames --ignore-submodules=none "${BASE}...HEAD" > "${FILES_TMP}.z"
+            # Percent-encoded one a line, since a name may hold a newline, and byte for byte: jq
+            # damages a name that is not UTF-8, and a letter on the edge of the blocks it reads.
+            od -An -v -tx1 < "${FILES_TMP}.z" > "${FILES_TMP}.hex"
+            awk '
+              BEGIN {
+                for (i = 45; i < 123; i++) {
+                  c = sprintf("%c", i)
+                  if (c ~ /[A-Za-z0-9._\/-]/) plain[sprintf("%02x", i)] = c
+                }
+              }
+              {
+                for (i = 1; i <= NF; i++)
+                  if ($i == "00") { print name; name = "" }
+                  else name = name ($i in plain ? plain[$i] : "%" $i)
+              }
+            ' "${FILES_TMP}.hex" > "${FILES_TMP}"
+            TOTAL_FILES=$(wc -l < "${FILES_TMP}" | tr -d ' ')
+          fi
+
+          if [ "${TOTAL_FILES}" -ge 3000 ]; then
+            echo "::error::PR modifies ${TOTAL_FILES} files, reaching GitHub's 3,000-file API ceiling; RedLoop PR gate cannot evaluate a truncated file list and refuses to silently pass."
+            exit 1
+          fi
+
+          # The repository this runs in may be another than the application's: where GitHub does
+          # not say that it is private, the text names no title or place.
+          PUBLIC_REPO=true
+          if [ "${REDLOOP_PRIVATE_REPO:-}" = "true" ]; then PUBLIC_REPO=false; fi
+
+          RESPS_FILE="${WORK_DIR}/responses.jsonl"
+          : > "${RESPS_FILE}"
+          # Ask the gate about one part of the change, or with no file about the application. An
+          # answer that holds no verdict stops the step: it would count as a part that passed.
+          ask_gate() {
+            local args=(--get --data "public=${PUBLIC_REPO}")
+            if [ -n "${REDLOOP_THRESHOLD}" ]; then
+              args+=(--data-urlencode "threshold=${REDLOOP_THRESHOLD}")
+            fi
+            if [ -n "${PR_NUMBER}" ]; then
+              args+=(--data-urlencode "pr_ref=#${PR_NUMBER}")
+            fi
+            : > "${ANSWER}"
+            if ! redloop "${AGAIN[@]}" -o "${ANSWER}" "${args[@]}" "$@" \
+                 "${BASE_URL}/api/targets/${REDLOOP_APP_ID}/pr-gate" \
+               || ! jq -es 'length == 1 and (.[0].verdict | type == "string")' "${ANSWER}" > /dev/null; then
+              echo "::error::RedLoop gave no verdict, so this change is not judged. If the line above does not say why, check that 'url' is the address RedLoop opens at, with no redirect or sign-in page before it."
+              exit 1
+            fi
+            cat "${ANSWER}" >> "${RESPS_FILE}"
+          }
+
+          if [ "${TOTAL_FILES}" -eq 0 ]; then
+            ask_gate
+          else
+            REMAINING_FILE="${WORK_DIR}/remaining.txt"
+            NEXT_FILE="${WORK_DIR}/next.txt"
+            cp "${FILES_TMP}" "${REMAINING_FILE}"
+
+            while [ -s "${REMAINING_FILE}" ]; do
+              # One files= per path, sent whole: a path may hold a comma. At most 50 a request
+              # and, past the first, 6,000 characters of them: a web server refuses a longer
+              # request line (nginx's 8 KB, HTTP 414).
+              PART=()
+              while IFS= read -r changed; do
+                PART+=(--data "files=${changed}")
+              done < <(awk '{ n += length + 7 } NR == 1 || (NR <= 50 && n <= 6000)' "${REMAINING_FILE}")
+              awk '{ n += length + 7 } !(NR == 1 || (NR <= 50 && n <= 6000))' "${REMAINING_FILE}" > "${NEXT_FILE}"
+              mv "${NEXT_FILE}" "${REMAINING_FILE}"
+              ask_gate "${PART[@]}"
+            done
+          fi
+
+          MERGED=$(jq -s --arg private "${REDLOOP_PRIVATE_REPO:-}" '
+            if length == 1 then .[0] else
+              ([.[].findings[]?] | unique_by(.id)) as $findings |
+              (
+                if any(.[]; .verdict == "fail") then "fail"
+                elif any(.[]; .verdict != "pass") then (first(.[] | select(.verdict != "pass") | .verdict) // "inconclusive")
+                else "pass"
+                end
+              ) as $verdict |
+              # Of a pass too, each request says what it matched below the threshold: every text
+              # that says something else is told.
+              (reduce (.[] | select(.verdict == $verdict) | .summary_markdown // empty) as $text ([];
+                if any(.[]; . == $text) then . else . + [$text] end
+              )) as $texts |
+              # GitHub takes 65,536 characters in a comment: they are told whole while they fit.
+              (reduce $texts[] as $text ("";
+                if (. + $text | utf8bytelength) >= 50000 then .
+                elif . == "" then $text
+                else . + "\n\n" + $text end
+              ) | if . == "" then ($texts[0] // "" | split("\n\n")[0] // "") else . end) as $fits |
+              ([$texts[] | . as $text | select($fits | contains($text) | not)] | length) as $cut |
+              ($fits + if $cut > 0 and $verdict != "fail"
+                then "\n\n…and \($cut) more parts of this change, none of which blocks." else "" end) as $told |
+              # What blocks and is named in no text shown: a line each, as the gate writes one.
+              def ref: if (.link // "") != "" then "[\(.reference)](\(.link))" else "\(.reference) " end;
+              [$findings[] | select(.blocking == true and (.reference // "") != "")
+                | ref as $ref | select($told | contains($ref) | not)
+                | "- \(.severity // "" | .[:1] | ascii_upcase)\(.severity // "" | .[1:])\(if .demonstrated == false and $private == "true" then ", Not demonstrated" else "" end): \($ref)"] as $unnamed |
+              (reduce $unnamed[] as $line ({text: $told, left: 0};
+                if .left > 0 or (.text + $line | utf8bytelength) >= 64900 then .left += 1
+                else .text += (if .text == $told then "\n\n" else "\n" end) + $line end
+              ) | .text + (if .left > 0 then "\n\n…and \(.left) more in RedLoop." else "" end)) as $summary |
+              {
+                verdict: $verdict,
+                blocking_count: (if ($findings | length) > 0 then ([$findings[] | select(.blocking == true)] | length) else ([.[].blocking_count // 0] | add) end),
+                matched_count: (if ($findings | length) > 0 then ($findings | length) else ([.[].matched_count // 0] | add) end),
+                summary_markdown: $summary
+              }
+            end
+          ' "${RESPS_FILE}")
+
+          VERDICT=$(printf '%s' "${MERGED}" | jq -r '.verdict')
+          BLOCKING_COUNT=$(printf '%s' "${MERGED}" | jq -r '.blocking_count // 0')
+          MATCHED_COUNT=$(printf '%s' "${MERGED}" | jq -r '.matched_count // 0')
+          SUMMARY_MD=$(printf '%s' "${MERGED}" | jq -r '.summary_markdown // ""')
+
+          # What the mark beside a rating means (RedLoop's own words for it), said
+          # here alone: the gate cannot tell whether the repository is public, where a comment
+          # adds nothing to a rating. Read off the rating a row or a line of the list opens with:
+          # a finding's title can hold the same words, and never opens a line.
+          if [ "${REDLOOP_PRIVATE_REPO:-}" = "true" ] &&
+            grep -Eq '^(\| |- )[A-Z][a-z]+, Not demonstrated( \||:) ' <<< "${SUMMARY_MD}"; then
+            SUMMARY_MD+=$'\n\nNot demonstrated: a run reported it without showing it working, or RedLoop filed it from a published advisory.'
+          fi
+
+          if [ -n "${SUMMARY_MD}" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            printf '%s\n' "${SUMMARY_MD}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+          if [ "${REDLOOP_POST_COMMENT}" = "true" ] && [ -n "${SUMMARY_MD}" ] && [ -n "${PR_NUMBER}" ]; then
+            post_sticky_comment "${SUMMARY_MD}" "${PR_NUMBER}" \
+              || echo "::warning::Could not write the RedLoop PR comment."
+          fi
+
+          echo "RedLoop PR Gate verdict: ${VERDICT} (blocking=${BLOCKING_COUNT}, matched=${MATCHED_COUNT})"
+          # After the verdict, which stands without it.
+          if [ "${REDLOOP_UPLOAD_SARIF}" = "true" ]; then download_sarif; fi
+          write_outputs
+          if [ "${VERDICT}" != "pass" ]; then
+            echo "::error::RedLoop PR Gate verdict is '${VERDICT}' (${BLOCKING_COUNT} blocking, ${MATCHED_COUNT} matched)."
+            exit 1
+          fi
+          exit "${REPORT_FAILED}"
+        fi
+
+        if [ "${REDLOOP_MODE}" = "scan" ]; then
+          BODY=$(jq -n --arg tid "${REDLOOP_APP_ID}" --arg mode "${REDLOOP_BOX_MODE}" \
+            '{target_id: $tid, box_mode: $mode}')
+          : > "${ANSWER}"
+          SCAN_ID=""
+          # Asked once: each start is a full test of the month's allowance.
+          if redloop -X POST -H "Content-Type: application/json" -d "${BODY}" -o "${ANSWER}" \
+            "${BASE_URL}/api/scans"; then
+            SCAN_ID=$(jq -rs 'if length == 1 then .[0].id | strings else empty end' "${ANSWER}") || true
+          fi
+          if [ -z "${SCAN_ID}" ]; then
+            echo "::error::RedLoop did not confirm that a run started. If the line above shows a number from 400 to 499, no run started: the README says what each means. Otherwise look at the application in RedLoop before you run this again: a run may be going."
+            exit 1
+          fi
+          echo "Started RedLoop run ${SCAN_ID}; waiting for release gate..."
+
+          MISSED=0
+          for _ in $(seq 1 120); do
+            : > "${ANSWER}"
+            GATE=""
+            if redloop "${AGAIN[@]}" -o "${ANSWER}" "${BASE_URL}/api/scans/${SCAN_ID}"; then
+              GATE=$(jq -rs 'if length == 1 then .[0].release_gate | strings else empty end' \
+                "${ANSWER}") || GATE=""
+            fi
+            case "${GATE}" in
+              queued|running) MISSED=0 ;;
+              "")
+                # A read that fails or names no gate, as while RedLoop restarts, says nothing about
+                # the run. Ten in a row end the wait.
+                MISSED=$((MISSED + 1))
+                if [ "${MISSED}" -ge 10 ]; then break; fi
+                ;;
+              *) break ;;
+            esac
+            sleep 30
+          done
+          if [ -z "${GATE}" ]; then
+            echo "::error::RedLoop says nothing more about run ${SCAN_ID} (the lines above say why), so this step stopped waiting. Run ${SCAN_ID} goes on in RedLoop: read its result there."
+            exit 1
+          fi
+
+          VERDICT="${GATE}"
+          echo "RedLoop run ${SCAN_ID} release gate: ${VERDICT}"
+          # Why it does not pass, or what a pass was told to leave untested and the known flaws it
+          # did not see: with paths and packages only where GitHub says the repository is private,
+          # since anyone reads a public one's log. The runner reads a command from "::" where a
+          # line starts and from "##[" anywhere in it: so it is one line that starts with a word
+          # of ours, and each "##[" in it is split.
+          WHY_FIELD=release_gate_why_public
+          if [ "${REDLOOP_PRIVATE_REPO:-}" = "true" ]; then WHY_FIELD=release_gate_why; fi
+          WHY=$(jq -r --arg field "${WHY_FIELD}" '.[$field] // "" | gsub("[[:cntrl:]]+"; " ") | gsub("##\\["; "## [")' "${ANSWER}")
+          if [ -n "${WHY}" ]; then
+            echo "RedLoop: ${WHY}"
+          fi
+          # After the verdict, which stands without it.
+          if [ "${REDLOOP_UPLOAD_SARIF}" = "true" ]; then download_sarif; fi
+          write_outputs
+          if [ "${VERDICT}" = "queued" ] || [ "${VERDICT}" = "running" ]; then
+            echo "::error::RedLoop run ${SCAN_ID} is still ${VERDICT} after 60 minutes; this step stopped waiting, and the run goes on in RedLoop."
+            exit 1
+          fi
+          if [ "${VERDICT}" != "passed" ]; then
+            echo "::error::RedLoop run ${SCAN_ID} finished with release gate '${VERDICT}'."
+            exit 1
+          fi
+          exit "${REPORT_FAILED}"
+        fi
+
+        # Every mode ends the step itself. After some errors, as in its arithmetic, bash leaves the
+        # block it is in and goes on below it, `set -e` or not.
+        echo "::error::RedLoop: not judged."
+        exit 1
